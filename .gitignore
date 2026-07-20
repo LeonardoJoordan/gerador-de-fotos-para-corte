@@ -1,2 +1,39 @@
-/.venv
-/__pycache__
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Ambientes virtuais
+.venv/
+venv/
+env/
+
+# Variaveis de ambiente locais
+.env
+.env.*
+!.env.example
+
+# Testes, cobertura e ferramentas
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Builds e pacotes
+build/
+dist/
+*.egg-info/
+
+# Editores
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+
+# Saida padrao gerada pelo programa
+Mosaico.pdf
