@@ -5,6 +5,7 @@ cross-compilation entre Windows e macOS.
 """
 
 import importlib.util
+from importlib.metadata import PackageNotFoundError, version
 import os
 import platform
 import shutil
@@ -17,8 +18,28 @@ APP_NAME = "Gerador de Fotos para Corte"
 EXECUTABLE_NAME = "GeradorFotosParaCorte"
 BUILD_DEPENDENCIES = {
     "nuitka": "Nuitka",
-    "ordered_set": "ordered-set",
 }
+RUNTIME_DEPENDENCIES = {
+    "PySide6": "PySide6",
+    "PIL": "Pillow",
+    "reportlab": "reportlab",
+}
+
+
+def _configure_console_output() -> None:
+    # Evita que símbolos das mensagens interrompam o build em terminais
+    # Windows configurados com páginas de código legadas, como CP1252.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+
+
+def _package_version(distribution_name: str) -> str:
+    try:
+        return version(distribution_name)
+    except PackageNotFoundError:
+        return "não instalada"
 
 
 def _optional_icon(base_dir: Path, filenames: tuple[str, ...]) -> Path | None:
@@ -30,9 +51,12 @@ def _optional_icon(base_dir: Path, filenames: tuple[str, ...]) -> Path | None:
     return next((path for path in candidates if path.is_file()), None)
 
 
-def _run(command: list[str], cwd: Path) -> None:
+def _run(command: list[str], cwd: Path, cache_dir: Path) -> None:
     print("\nComando de compilação:\n  " + " ".join(command))
-    subprocess.run(command, cwd=cwd, check=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    environment = os.environ.copy()
+    environment["NUITKA_CACHE_DIR"] = str(cache_dir)
+    subprocess.run(command, cwd=cwd, env=environment, check=True)
 
 
 def _package_windows(output_dir: Path) -> None:
@@ -90,6 +114,7 @@ def _package_macos(base_dir: Path, output_dir: Path) -> None:
 
 
 def build_app() -> int:
+    _configure_console_output()
     system = platform.system()
     if system not in {"Windows", "Darwin"}:
         print(
@@ -98,9 +123,10 @@ def build_app() -> int:
         )
         return 2
 
+    required_dependencies = BUILD_DEPENDENCIES | RUNTIME_DEPENDENCIES
     missing_dependencies = [
         package_name
-        for module_name, package_name in BUILD_DEPENDENCIES.items()
+        for module_name, package_name in required_dependencies.items()
         if importlib.util.find_spec(module_name) is None
     ]
     if missing_dependencies:
@@ -112,9 +138,19 @@ def build_app() -> int:
         )
         return 2
 
+    print(f"🐍 Python {platform.python_version()} ({sys.executable})")
+    print(
+        "📦 Versões: "
+        + ", ".join(
+            f"{package_name} {_package_version(package_name)}"
+            for package_name in required_dependencies.values()
+        )
+    )
+
     base_dir = Path(__file__).resolve().parent
     main_file = base_dir / "app.py"
     output_dir = base_dir / "build" / f"nuitka-{system.casefold()}"
+    cache_dir = base_dir / "build" / ".nuitka-cache"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     command = [
@@ -130,11 +166,10 @@ def build_app() -> int:
         "--include-package-data=reportlab",
         # Mantém os codecs disponíveis mesmo em ambientes Python mínimos.
         "--include-module=encodings",
-        "--follow-imports",
         "--clang",
         "--lto=no",
         f"--jobs={max(1, os.cpu_count() or 1)}",
-        "--show-progress",
+        "--progress-bar=auto",
         "--assume-yes-for-downloads",
         "--remove-output",
         f"--output-dir={output_dir}",
@@ -164,7 +199,7 @@ def build_app() -> int:
     command.append(str(main_file))
     print(f"🚀 Compilando {APP_NAME} para {system}...")
     try:
-        _run(command, base_dir)
+        _run(command, base_dir, cache_dir)
         if system == "Windows":
             _package_windows(output_dir)
         else:
