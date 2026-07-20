@@ -20,10 +20,21 @@ env/
 .coverage
 htmlcov/
 
-# Builds e pacotes
-build/
-dist/
+# Builds e pacotes Python / Nuitka
+/build/
+/dist/
 *.egg-info/
+*.build/
+*.dist/
+*.onefile-build/
+*.dmg
+
+# Flatpak
+/.flatpak-builder/
+/build-dir/
+/repo/
+*.flatpak
+*.flatpakref
 
 # Editores
 .idea/
