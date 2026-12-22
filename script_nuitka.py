@@ -20,8 +20,9 @@ BUILD_DEPENDENCIES = {
     "nuitka": "Nuitka",
 }
 RUNTIME_DEPENDENCIES = {
-    "PySide6": "PySide6",
+    "PySide6": "PySide6_Essentials",
     "PIL": "Pillow",
+    "pillow_heif": "pillow-heif",
     "reportlab": "reportlab",
 }
 
@@ -162,6 +163,7 @@ def build_app() -> int:
         "--include-qt-plugins=imageformats,platforms,styles",
         "--include-module=engine",
         "--include-package=PIL",
+        "--include-package=pillow_heif",
         "--include-package=reportlab",
         "--include-package-data=reportlab",
         # Mantém os codecs disponíveis mesmo em ambientes Python mínimos.

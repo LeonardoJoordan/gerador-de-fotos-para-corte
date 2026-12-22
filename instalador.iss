@@ -1,5 +1,5 @@
 #define AppName "Gerador de Fotos para Corte"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define AppExeName "GeradorFotosParaCorte.exe"
 #define AppPublisher "Leo Belisario"
 

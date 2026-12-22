@@ -1,593 +1,795 @@
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
-from PySide6.QtCore import QRectF, QSettings, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QFileDialog,
-                               QComboBox, QFrame, QHBoxLayout, QInputDialog,
-                               QLabel, QLineEdit, QMainWindow, QMessageBox,
-                               QPushButton, QSizePolicy, QSpinBox, QVBoxLayout,
-                               QWidget)
-from engine import generate_mosaic_pdf
+
+from PySide6.QtCore import QSettings, QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication,
+                               QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+                               QFrame, QGridLayout, QHBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem,
+                               QMainWindow, QMessageBox, QProgressDialog,
+                               QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+                               QVBoxLayout, QWidget)
+
+import engine
+from sizes import MAX_ITEM_MM, SizesDialog, size_label
+from style import STYLESHEET
+from widgets import CropEditor, PdfWorker, PixmapStore, SheetPreview, ThumbnailLoader
+
+DEFAULT_SIZES = {
+    "3x4": {"width": 30, "height": 40},
+    "5x7": {"width": 50, "height": 70},
+    "10x15": {"width": 100, "height": 150},
+}
+PHOTO_ROLE = Qt.ItemDataRole.UserRole
 
 
-class PhotoPreviewWidget(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.item_width = 30
-        self.item_height = 40
-        self.setMinimumSize(210, 180)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    def set_dimensions(self, width, height):
-        self.item_width = max(1, width)
-        self.item_height = max(1, height)
-        self.update()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-
-        canvas_rect = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
-        painter.setPen(QPen(QColor("#36363d"), 1))
-        painter.setBrush(QColor("#141416"))
-        painter.drawRoundedRect(canvas_rect, 7, 7)
-
-        bounds = canvas_rect.adjusted(24, 18, -24, -18)
-        ratio = self.item_width / self.item_height
-
-        if bounds.width() / bounds.height() > ratio:
-            photo_h = bounds.height()
-            photo_w = photo_h * ratio
-        else:
-            photo_w = bounds.width()
-            photo_h = photo_w / ratio
-
-        photo_rect = QRectF(
-            bounds.center().x() - (photo_w / 2),
-            bounds.center().y() - (photo_h / 2),
-            photo_w,
-            photo_h,
-        )
-
-        shadow_rect = photo_rect.translated(5, 6)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 70))
-        painter.drawRoundedRect(shadow_rect, 5, 5)
-
-        painter.setPen(QPen(QColor("#2dd4bf"), 2))
-        painter.setBrush(QColor("#edf2f7"))
-        painter.drawRoundedRect(photo_rect, 5, 5)
-
-        icon_size = min(photo_rect.width(), photo_rect.height())
-        head_radius = max(5, icon_size * 0.12)
-        center_x = photo_rect.center().x()
-        head_y = photo_rect.top() + (photo_rect.height() * 0.34)
-
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#2f80ed"))
-        painter.drawEllipse(
-            QRectF(center_x - head_radius, head_y - head_radius, head_radius * 2, head_radius * 2)
-        )
-
-        shoulder_w = icon_size * 0.48
-        shoulder_h = icon_size * 0.22
-        shoulder_y = head_y + (head_radius * 1.45)
-        painter.drawRoundedRect(
-            QRectF(center_x - (shoulder_w / 2), shoulder_y, shoulder_w, shoulder_h),
-            shoulder_h / 2,
-            shoulder_h / 2,
-        )
+def plural(count, singular, plural_form):
+    return f"{count} {singular if count == 1 else plural_form}"
 
 
 class MosaicApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("GeradorDeFotosParaCorte", "GeradorDeFotosParaCorte")
-        self.presets = {}
-        self._restoring_settings = True
-        self.setWindowTitle("Gerador de Mosaico com Marcas de Corte")
-        self.resize(720, 620)
+        self.sizes = {}
         self.selected_folder = None
+        self.pixmaps = PixmapStore()
+        self.unreadable = {}
+        self.sequence = []
+        self.page_index = 0
+        self.worker = None
+        self.output_path = None
+        self.progress_dialog = None
+        self._restoring_settings = True
+        self._updating_list = False
+        self._updating_editor = False
 
-        central_widget = QWidget()
-        central_widget.setObjectName("root")
-        self.setCentralWidget(central_widget)
-        layout = QVBoxLayout(central_widget)
-        layout.setContentsMargins(24, 22, 24, 24)
-        layout.setSpacing(16)
+        self.loader = ThumbnailLoader(self)
+        self.loader.loaded.connect(self.handle_thumbnail_loaded)
+        self.loader.failed.connect(self.handle_thumbnail_failed)
 
-        self.setStyleSheet("""
-            QWidget#root {
-                background: #101012;
-                color: #f3f4f6;
-                font-size: 14px;
-            }
-            QDialog {
-                background: #101012;
-                color: #f3f4f6;
-            }
-            QLabel {
-                color: #f3f4f6;
-            }
-            QLabel#title {
-                color: #f9fafb;
-                font-size: 22px;
-                font-weight: 700;
-            }
-            QLabel#subtitle,
-            QLabel#folderPath {
-                color: #a8adb8;
-            }
-            QFrame#panel {
-                background: #1a1a1d;
-                border: 1px solid #2f3037;
-                border-radius: 8px;
-            }
-            QSpinBox {
-                background: #222228;
-                border: 1px solid #3a3b44;
-                border-radius: 6px;
-                color: #f8fafc;
-                min-height: 40px;
-                padding: 0 12px;
-                selection-background-color: #2dd4bf;
-                selection-color: #101012;
-            }
-            QSpinBox:focus {
-                border-color: #2dd4bf;
-            }
-            QSpinBox::up-button,
-            QSpinBox::down-button {
-                width: 0;
-                height: 0;
-                border: none;
-                background: transparent;
-            }
-            QComboBox,
-            QLineEdit {
-                background: #222228;
-                border: 1px solid #3a3b44;
-                border-radius: 6px;
-                color: #f8fafc;
-                min-height: 36px;
-                padding: 0 10px;
-                selection-background-color: #2dd4bf;
-                selection-color: #101012;
-            }
-            QComboBox:focus,
-            QLineEdit:focus {
-                border-color: #2dd4bf;
-            }
-            QComboBox QAbstractItemView {
-                background: #222228;
-                border: 1px solid #3a3b44;
-                color: #f8fafc;
-                selection-background-color: #0f766e;
-                selection-color: #ffffff;
-                outline: none;
-            }
-            QPushButton {
-                background: #222228;
-                border: 1px solid #3a3b44;
-                border-radius: 6px;
-                color: #f3f4f6;
-                min-height: 36px;
-                padding: 0 14px;
-            }
-            QPushButton:hover {
-                background: #2b2c33;
-                border-color: #4b4d57;
-            }
-            QPushButton:disabled {
-                background: #1d1d21;
-                border-color: #2c2d33;
-                color: #6f737d;
-            }
-            QPushButton#primaryButton {
-                background: #2f80ed;
-                border-color: #2f80ed;
-                color: #ffffff;
-                font-weight: 700;
-                min-height: 42px;
-            }
-            QPushButton#primaryButton:hover {
-                background: #1f6fd2;
-                border-color: #1f6fd2;
-            }
-            QPushButton#primaryButton:disabled {
-                background: #275484;
-                border-color: #275484;
-            }
-            QPushButton#toggleButton {
-                background: #2a2b31;
-                border-color: #44454f;
-                color: #d7dbe3;
-                font-weight: 700;
-                min-width: 128px;
-            }
-            QPushButton#toggleButton:checked {
-                background: #0f766e;
-                border-color: #14b8a6;
-                color: #ffffff;
-            }
-        """)
+        self.setWindowTitle("Gerador de Mosaico com Marcas de Corte")
+        self.setAcceptDrops(True)
+        self.setStyleSheet(STYLESHEET)
+        self.resize(1240, 800)
 
-        header_layout = QVBoxLayout()
-        header_layout.setSpacing(4)
-        title = QLabel("Gerador de fotos para corte")
-        title.setObjectName("title")
-        subtitle = QLabel("Monte o PDF em A4 com marcas de corte e escolha se o verso deve ser incluído.")
-        subtitle.setObjectName("subtitle")
-        subtitle.setWordWrap(True)
-        header_layout.addWidget(title)
-        header_layout.addWidget(subtitle)
-        layout.addLayout(header_layout)
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        columns = QHBoxLayout(root)
+        columns.setContentsMargins(20, 18, 20, 18)
+        columns.setSpacing(16)
+        columns.addWidget(self._build_controls())
+        columns.addLayout(self._build_photos_column(), 2)
+        columns.addLayout(self._build_preview_column(), 3)
 
-        # Dimensões
-        dim_panel = QFrame()
-        dim_panel.setObjectName("panel")
-        dim_layout = QVBoxLayout(dim_panel)
-        dim_layout.setContentsMargins(16, 16, 16, 16)
-        dim_layout.setSpacing(14)
+        self.restore_session_state()
 
-        preset_layout = QHBoxLayout()
-        preset_layout.setSpacing(8)
-        preset_label = QLabel("Predefinição")
-        self.preset_combo = QComboBox()
-        self.preset_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.preset_combo.currentIndexChanged.connect(self.apply_selected_preset)
-        self.btn_save_preset = QPushButton("Salvar atual")
-        self.btn_save_preset.clicked.connect(self.create_preset)
-        self.btn_delete_preset = QPushButton("Excluir")
-        self.btn_delete_preset.setEnabled(False)
-        self.btn_delete_preset.clicked.connect(self.delete_selected_preset)
-        preset_layout.addWidget(preset_label)
-        preset_layout.addWidget(self.preset_combo, 1)
-        preset_layout.addWidget(self.btn_save_preset)
-        preset_layout.addWidget(self.btn_delete_preset)
-        dim_layout.addLayout(preset_layout)
+    # --- Construção da interface -----------------------------------------
 
-        dim_content_layout = QHBoxLayout()
-        dim_content_layout.setSpacing(18)
+    def _panel(self, title):
+        panel = QFrame()
+        panel.setObjectName("panel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(8)
+        label = QLabel(title)
+        label.setObjectName("sectionTitle")
+        layout.addWidget(label)
+        return panel, layout
 
-        dim_controls_layout = QVBoxLayout()
-        dim_controls_layout.setSpacing(10)
+    def _spin(self, minimum, maximum, value, suffix="", decimals=0):
+        spin = QDoubleSpinBox() if decimals else QSpinBox()
+        if decimals:
+            spin.setDecimals(decimals)
+        spin.setRange(minimum, maximum)
+        spin.setValue(value)
+        spin.setSuffix(suffix)
+        spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        return spin
 
-        dim_label = QLabel("Tamanho de cada foto")
-        self.input_width = QSpinBox()
-        self.input_width.setRange(1, 300)
-        self.input_width.setValue(30)
-        self.input_width.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.input_width.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.input_height = QSpinBox()
-        self.input_height.setRange(1, 300)
-        self.input_height.setValue(40)
-        self.input_height.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.input_height.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    def _build_controls(self):
+        content = QWidget()
+        content.setObjectName("controls")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
 
-        width_layout = QVBoxLayout()
-        width_layout.setSpacing(5)
-        width_layout.addWidget(QLabel("Largura (mm):"))
-        width_layout.addWidget(self.input_width)
+        layout.addWidget(self._build_editor())
 
-        height_layout = QVBoxLayout()
-        height_layout.setSpacing(5)
-        height_layout.addWidget(QLabel("Altura (mm):"))
-        height_layout.addWidget(self.input_height)
+        panel, print_layout = self._panel("Impressão")
+        self.paper_combo = QComboBox()
+        self.paper_combo.addItems(list(engine.PAPER_SIZES))
+        self.margin_spin = self._spin(engine.MIN_MARGIN_MM, 40, engine.MIN_MARGIN_MM, " mm")
+        self.gap_spin = self._spin(0, 30, 0, " mm", decimals=1)
+        self.margin_check = QCheckBox("Margem de sangria")
+        self.margin_check.setChecked(True)
+        self.marks_check = QCheckBox("Marcas de corte")
+        self.marks_check.setChecked(True)
+        self.back_combo = QComboBox()
+        self.back_combo.addItem("Todas as frentes, depois os versos", engine.BACK_SEPARATE)
+        self.back_combo.addItem("Frente e verso, folha por folha", engine.BACK_INTERLEAVED)
+        self.back_combo.addItem("Sem verso", engine.BACK_NONE)
+        self.back_combo.setToolTip(
+            "Todas as frentes, depois os versos: páginas frente 1, frente 2, verso 1, verso 2.\n"
+            "Folha por folha: páginas frente 1, verso 1, frente 2, verso 2.\n"
+            "Com verso, o PDF traz setas indicando a borda do papel que entra primeiro."
+        )
+        self.back_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.margin_hint = QLabel()
+        grid = QGridLayout()
+        for row, (label, widget) in enumerate((
+            (QLabel("Papel"), self.paper_combo),
+            (self.margin_check, self.margin_spin),
+            (self.margin_hint, None),
+            (QLabel("Espaço entre fotos"), self.gap_spin),
+        )):
+            if widget is None:
+                label.setObjectName("hint")
+                label.setWordWrap(True)
+                grid.addWidget(label, row, 0, 1, 2)
+            else:
+                grid.addWidget(label, row, 0)
+                grid.addWidget(widget, row, 1)
+        print_layout.addLayout(grid)
+        self.marks_check.setText(
+            f"Marcas de corte (reserva {engine.CROP_MARKS_MM:.0f} mm de cada lado)"
+        )
+        print_layout.addWidget(self.marks_check)
+        print_layout.addWidget(QLabel("Verso"))
+        print_layout.addWidget(self.back_combo)
+        self.rotate_check = QCheckBox("Girar fotos para economizar papel")
+        self.rotate_check.setChecked(True)
+        print_layout.addWidget(self.rotate_check)
+        self.paper_combo.currentIndexChanged.connect(self.handle_options_changed)
+        self.margin_spin.valueChanged.connect(self.handle_options_changed)
+        self.margin_check.toggled.connect(self.handle_options_changed)
+        self.marks_check.toggled.connect(self.handle_options_changed)
+        self.gap_spin.valueChanged.connect(self.handle_options_changed)
+        self.back_combo.currentIndexChanged.connect(self.handle_options_changed)
+        self.rotate_check.toggled.connect(self.handle_options_changed)
+        layout.addWidget(panel)
+        layout.addStretch()
 
-        dim_controls_layout.addWidget(dim_label)
-        dim_controls_layout.addLayout(width_layout)
-        dim_controls_layout.addLayout(height_layout)
-        dim_controls_layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        scroll.setFixedWidth(330)
+        return scroll
 
-        self.preview = PhotoPreviewWidget()
-        self.input_width.valueChanged.connect(self.handle_dimensions_changed)
-        self.input_height.valueChanged.connect(self.handle_dimensions_changed)
+    def _build_editor(self):
+        self.editor_panel, editor_layout = self._panel("Ajuste da foto")
+        self.crop_editor = CropEditor(self.pixmaps)
+        self.crop_editor.focus_changed.connect(self.refresh_sheet)
+        editor_layout.addWidget(self.crop_editor)
+        self.editor_hint = QLabel()
+        self.editor_hint.setObjectName("subtitle")
+        self.editor_hint.setWordWrap(True)
+        editor_layout.addWidget(self.editor_hint)
 
-        dim_content_layout.addLayout(dim_controls_layout, 1)
-        dim_content_layout.addWidget(self.preview, 2)
-        dim_layout.addLayout(dim_content_layout)
-        layout.addWidget(dim_panel)
-        self.update_preview()
+        self.fit_combo = QComboBox()
+        self.fit_combo.addItem("Cortar para preencher", engine.FIT_CROP)
+        self.fit_combo.addItem("Encaixar inteira", engine.FIT_CONTAIN)
+        self.fit_combo.activated.connect(self.apply_fit)
+        self.copies_spin = self._spin(1, 999, 1)
+        self.copies_spin.valueChanged.connect(self.apply_copies)
+        row = QHBoxLayout()
+        row.addWidget(self.fit_combo, 1)
+        row.addWidget(QLabel("Cópias"))
+        row.addWidget(self.copies_spin)
+        editor_layout.addLayout(row)
 
-        # Seleção de Pasta
-        folder_panel = QFrame()
-        folder_panel.setObjectName("panel")
-        folder_layout = QHBoxLayout(folder_panel)
-        folder_layout.setContentsMargins(16, 14, 16, 14)
-        folder_layout.setSpacing(12)
+        row = QHBoxLayout()
+        for text, tooltip, handler in (
+            ("⟲", "Girar para a esquerda", lambda: self.rotate_selected(-90)),
+            ("⟳", "Girar para a direita", lambda: self.rotate_selected(90)),
+            ("Centralizar", "Voltar o corte ao centro", self.center_selected),
+        ):
+            button = QPushButton(text)
+            button.setToolTip(tooltip)
+            button.clicked.connect(handler)
+            row.addWidget(button)
+        editor_layout.addLayout(row)
+        return self.editor_panel
 
-        self.btn_folder = QPushButton("Selecionar Pasta")
+    def _build_photos_column(self):
+        layout = QVBoxLayout()
+        layout.setSpacing(10)
+
+        buttons = QHBoxLayout()
+        self.btn_folder = QPushButton("Selecionar pasta")
         self.btn_folder.clicked.connect(self.select_folder)
-        self.lbl_folder = QLabel("Nenhuma pasta selecionada")
-        self.lbl_folder.setObjectName("folderPath")
-        self.lbl_folder.setWordWrap(True)
-        self.lbl_folder.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self.lbl_folder.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        folder_layout.addWidget(self.btn_folder)
-        folder_layout.addWidget(self.lbl_folder)
-        layout.addWidget(folder_panel)
+        self.btn_add = QPushButton("Adicionar fotos")
+        self.btn_add.clicked.connect(self.select_files)
+        buttons.addWidget(self.btn_folder)
+        buttons.addWidget(self.btn_add)
+        layout.addLayout(buttons)
 
-        # Opções
-        options_panel = QFrame()
-        options_panel.setObjectName("panel")
-        options_layout = QHBoxLayout(options_panel)
-        options_layout.setContentsMargins(16, 14, 16, 14)
-        options_layout.setSpacing(12)
+        self.photo_list = QListWidget()
+        self.photo_list.setIconSize(QSize(44, 44))
+        self.photo_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.photo_list.setMinimumWidth(260)
+        self.photo_list.itemChanged.connect(self.handle_item_changed)
+        self.photo_list.itemSelectionChanged.connect(self.handle_selection_changed)
+        self.photo_list.currentItemChanged.connect(self.handle_selection_changed)
+        layout.addWidget(self.photo_list, 1)
 
-        options_text_layout = QVBoxLayout()
-        options_text_layout.setSpacing(2)
-        option_title = QLabel("Verso com nomes")
-        option_detail = QLabel("Cria a página espelhada com o nome dos arquivos.")
-        option_detail.setObjectName("folderPath")
-        option_detail.setWordWrap(True)
-        options_text_layout.addWidget(option_title)
-        options_text_layout.addWidget(option_detail)
+        list_buttons = QHBoxLayout()
+        self.btn_select_all = QPushButton("Selecionar todas")
+        self.btn_select_all.clicked.connect(self.photo_list.selectAll)
+        self.btn_remove = QPushButton("Remover")
+        self.btn_remove.clicked.connect(self.remove_selected)
+        list_buttons.addWidget(self.btn_select_all)
+        list_buttons.addWidget(self.btn_remove)
+        layout.addLayout(list_buttons)
 
-        self.toggle_back = QPushButton("Ligado")
-        self.toggle_back.setObjectName("toggleButton")
-        self.toggle_back.setCheckable(True)
-        self.toggle_back.setChecked(True)
-        self.toggle_back.clicked.connect(self.update_option_labels)
+        layout.addWidget(QLabel("Tamanho das fotos"))
+        size_row = QHBoxLayout()
+        self.size_combo = QComboBox()
+        self.size_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.size_combo.currentIndexChanged.connect(self.handle_options_changed)
+        self.btn_sizes = QPushButton("Tamanhos...")
+        self.btn_sizes.setToolTip("Cadastrar, alterar ou excluir tamanhos de fotos")
+        self.btn_sizes.clicked.connect(self.edit_sizes)
+        size_row.addWidget(self.size_combo, 1)
+        size_row.addWidget(self.btn_sizes)
+        layout.addLayout(size_row)
+        return layout
 
-        options_layout.addLayout(options_text_layout)
-        options_layout.addStretch()
-        options_layout.addWidget(self.toggle_back)
-        layout.addWidget(options_panel)
+    def _build_preview_column(self):
+        layout = QVBoxLayout()
+        layout.setSpacing(10)
+        self.summary = QLabel()
+        self.summary.setObjectName("summary")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
 
-        # Botão Gerar
-        self.btn_generate = QPushButton()
+        self.sheet = SheetPreview(self.pixmaps)
+        self.sheet.photo_clicked.connect(self.select_photo)
+        layout.addWidget(self.sheet, 1)
+
+        navigation = QHBoxLayout()
+        self.btn_previous = QPushButton("Anterior")
+        self.btn_previous.clicked.connect(lambda: self.show_page(self.page_index - 1))
+        self.btn_next = QPushButton("Próxima")
+        self.btn_next.clicked.connect(lambda: self.show_page(self.page_index + 1))
+        self.page_label = QLabel()
+        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.page_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        navigation.addWidget(self.btn_previous)
+        navigation.addWidget(self.page_label)
+        navigation.addWidget(self.btn_next)
+        layout.addLayout(navigation)
+
+        self.btn_generate = QPushButton("Gerar PDF")
         self.btn_generate.setObjectName("primaryButton")
         self.btn_generate.clicked.connect(self.generate_pdf)
         layout.addWidget(self.btn_generate)
-        self.update_option_labels()
-        self.load_presets()
-        self.restore_session_state()
+        return layout
+
+    # --- Lista de fotos ---------------------------------------------------
+
+    def _items(self):
+        return [self.photo_list.item(row) for row in range(self.photo_list.count())]
+
+    def included_photos(self):
+        return [
+            item.data(PHOTO_ROLE)
+            for item in self._items()
+            if item.checkState() == Qt.CheckState.Checked
+        ]
+
+    def selected_photos(self):
+        return [item.data(PHOTO_ROLE) for item in self.photo_list.selectedItems()]
+
+    def _current_photo(self):
+        """Foto mostrada no editor: a atual, se ela fizer parte da seleção."""
+        selected = self.photo_list.selectedItems()
+        current = self.photo_list.currentItem()
+        if not selected:
+            return None
+        return (current if current in selected else selected[0]).data(PHOTO_ROLE)
+
+    def _update_item_text(self, item):
+        photo = item.data(PHOTO_ROLE)
+        text = photo.path.name
+        if photo in self.unreadable:
+            text += "\nNão foi possível ler"
+        elif photo.copies > 1:
+            text += f"\n{photo.copies} cópias"
+        self._updating_list = True
+        item.setText(text)
+        self._updating_list = False
+
+    def add_photos(self, paths):
+        known = {item.data(PHOTO_ROLE).path for item in self._items()}
+        placeholder = QPixmap(44, 44)
+        placeholder.fill(Qt.GlobalColor.transparent)
+        self._updating_list = True
+        for path in paths:
+            path = Path(path)
+            if path in known:
+                continue
+            known.add(path)
+            photo = engine.PhotoItem(path)
+            item = QListWidgetItem(QIcon(placeholder), path.name)
+            item.setData(PHOTO_ROLE, photo)
+            item.setToolTip(str(path))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.photo_list.addItem(item)
+            self.loader.request(photo)
+        self._updating_list = False
+        if self.photo_list.currentItem() is None and self.photo_list.count():
+            self.photo_list.setCurrentRow(0)
+        self.refresh_layout()
+
+    def clear_photos(self):
+        for item in self._items():
+            self._forget(item.data(PHOTO_ROLE))
+        self.photo_list.clear()
+
+    def _forget(self, photo):
+        self.pixmaps.discard(photo)
+        self.unreadable.pop(photo, None)
+
+    def remove_selected(self):
+        for item in self.photo_list.selectedItems():
+            self._forget(item.data(PHOTO_ROLE))
+            self.photo_list.takeItem(self.photo_list.row(item))
+        self.handle_selection_changed()
+        self.refresh_layout()
+
+    def _item_for(self, photo):
+        return next((i for i in self._items() if i.data(PHOTO_ROLE) is photo), None)
+
+    def select_photo(self, photo):
+        item = self._item_for(photo)
+        if item:
+            self.photo_list.setCurrentItem(item)
+
+    def handle_thumbnail_loaded(self, photo, image):
+        item = self._item_for(photo)
+        if item is None:
+            return  # Removida enquanto a miniatura carregava.
+        self.pixmaps.add(photo, image)
+        self._updating_list = True
+        item.setIcon(QIcon(self.pixmaps.get(photo)))
+        self._updating_list = False
+        self.sheet.update()
+        self.crop_editor.update()
+
+    def handle_thumbnail_failed(self, photo, reason):
+        item = self._item_for(photo)
+        if item is None:
+            return
+        self.unreadable[photo] = reason
+        self._updating_list = True
+        item.setCheckState(Qt.CheckState.Unchecked)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+        item.setToolTip(f"{photo.path}\n{reason}")
+        self._updating_list = False
+        self._update_item_text(item)
+        self.refresh_layout()
+
+    def handle_item_changed(self, item):
+        if not self._updating_list:
+            self.refresh_layout()
+
+    def handle_selection_changed(self, *args):
+        self.refresh_editor()
+        self.sheet.set_highlighted(self.selected_photos())
 
     def select_folder(self):
-        initial_folder = self.selected_folder or ""
         folder = QFileDialog.getExistingDirectory(
-            self,
-            "Selecione a pasta com as fotos",
-            initial_folder,
+            self, "Selecione a pasta com as fotos", self.selected_folder or ""
         )
-        if folder:
-            self.set_selected_folder(folder)
-            self.save_session_state()
+        if not folder:
+            return
+        if self.photo_list.count():
+            box = QMessageBox(self)
+            box.setWindowTitle("Selecionar pasta")
+            box.setText("Já existem fotos na lista. O que deseja fazer?")
+            replace_button = box.addButton("Substituir", QMessageBox.ButtonRole.AcceptRole)
+            add_button = box.addButton("Adicionar", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is replace_button:
+                self.clear_photos()
+            elif box.clickedButton() is not add_button:
+                return
+        self.open_folder(folder)
+        self.save_session_state()
 
-    def set_selected_folder(self, folder):
-        self.selected_folder = str(folder)
-        folder_path = Path(folder)
-        self.lbl_folder.setText(f"{folder_path.name} - {folder_path}")
-        self.lbl_folder.setToolTip(str(folder_path))
-
-    def update_option_labels(self, *args):
-        if self.toggle_back.isChecked():
-            self.toggle_back.setText("Ligado")
-            self.btn_generate.setText("Gerar PDF com verso")
-        else:
-            self.toggle_back.setText("Desligado")
-            self.btn_generate.setText("Gerar PDF só com fotos")
-        if not self._restoring_settings:
-            self.settings.setValue("session/include_back", self.toggle_back.isChecked())
-
-    def update_preview(self, *args):
-        self.preview.set_dimensions(self.input_width.value(), self.input_height.value())
-
-    def handle_dimensions_changed(self, *args):
-        self.update_preview()
-        self.sync_preset_selection()
-        if not self._restoring_settings:
-            self.settings.setValue("session/width", self.input_width.value())
-            self.settings.setValue("session/height", self.input_height.value())
-
-    def load_presets(self):
-        self.presets = {}
-        raw_presets = self.settings.value("presets/items", "{}")
+    def open_folder(self, folder, warn=True):
         try:
-            saved_presets = json.loads(raw_presets) if isinstance(raw_presets, str) else {}
-        except (TypeError, json.JSONDecodeError):
-            saved_presets = {}
+            images = engine.list_images(folder)
+        except OSError as exc:
+            if warn:
+                QMessageBox.warning(self, "Aviso", f"Não foi possível abrir a pasta:\n{exc}")
+            return
+        self.selected_folder = str(folder)
+        self.add_photos(images)
+        if warn and not images:
+            QMessageBox.warning(self, "Aviso", "Nenhuma imagem válida encontrada na pasta.")
 
-        if isinstance(saved_presets, dict):
-            for name, dimensions in saved_presets.items():
-                if not isinstance(name, str) or not name.strip() or not isinstance(dimensions, dict):
-                    continue
-                try:
-                    width = int(dimensions["width"])
-                    height = int(dimensions["height"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if 1 <= width <= 300 and 1 <= height <= 300:
-                    self.presets[name.strip()] = {"width": width, "height": height}
-
-        self.refresh_preset_combo()
-
-    def save_presets(self):
-        self.settings.setValue(
-            "presets/items",
-            json.dumps(self.presets, ensure_ascii=False),
+    def select_files(self):
+        patterns = " ".join(
+            f"*{ext} *{ext.upper()}" for ext in sorted(engine.VALID_EXTENSIONS)
         )
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Adicionar fotos", self.selected_folder or "", f"Imagens ({patterns})"
+        )
+        self.add_photos(files)
+
+    def dragEnterEvent(self, event):
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = []
+        for url in event.mimeData().urls():
+            path = Path(url.toLocalFile())
+            try:
+                if path.is_dir():
+                    paths += engine.list_images(path)
+                elif engine.is_image_file(path):
+                    paths.append(path)
+            except OSError:
+                continue
+        event.acceptProposedAction()
+        self.add_photos(paths)
+
+    # --- Ajustes por foto -------------------------------------------------
+
+    def refresh_editor(self):
+        photo = self._current_photo()
+        count = len(self.photo_list.selectedItems())
+        self.editor_panel.setEnabled(photo is not None)
+        self.btn_remove.setEnabled(photo is not None)
+        self.crop_editor.set_photo(photo, self.current_options())
+        if count > 1:
+            self.editor_hint.setText(
+                f"{count} fotos selecionadas: os botões valem para todas; arrastar, só para esta."
+            )
+        else:
+            self.editor_hint.setText("Arraste a foto para reposicionar o corte.")
+        if photo:
+            self._updating_editor = True
+            self.fit_combo.setCurrentIndex(self.fit_combo.findData(photo.fit))
+            self.copies_spin.setValue(photo.copies)
+            self._updating_editor = False
+
+    def apply_fit(self, *args):
+        for photo in self.selected_photos():
+            photo.fit = self.fit_combo.currentData()
+        self.refresh_editor()
+        self.refresh_sheet()
+
+    def apply_copies(self, value):
+        if self._updating_editor:
+            return
+        for item in self.photo_list.selectedItems():
+            item.data(PHOTO_ROLE).copies = value
+            self._update_item_text(item)
+        self.refresh_layout()
+
+    def rotate_selected(self, degrees):
+        for photo in self.selected_photos():
+            photo.rotation = (photo.rotation + degrees) % 360
+            photo.focus_x = photo.focus_y = 0.5
+        self.refresh_editor()
+        self.refresh_sheet()
+
+    def center_selected(self):
+        for photo in self.selected_photos():
+            photo.focus_x = photo.focus_y = 0.5
+        self.refresh_editor()
+        self.refresh_sheet()
+
+    # --- Prévia da folha --------------------------------------------------
+
+    def current_options(self):
+        size = self.sizes[self.size_combo.currentData()]
+        return engine.LayoutOptions(
+            item_w=size["width"],
+            item_h=size["height"],
+            paper=engine.PAPER_SIZES[self.paper_combo.currentText()],
+            margin=self.margin_spin.value() if self.margin_check.isChecked() else 0,
+            gap=self.gap_spin.value(),
+            crop_marks=self.marks_check.isChecked(),
+            back_mode=self.back_combo.currentData(),
+            auto_rotate=self.rotate_check.isChecked(),
+        )
+
+    def refresh_layout(self):
+        """Refaz a diagramação após mudar fotos, cópias ou opções."""
+        photos = self.included_photos()
+        options = self.current_options()
+        self.sequence = []
+        try:
+            pages = engine.plan_pages(photos, options)
+        except ValueError as exc:
+            self.summary.setText("A foto não cabe no papel")
+            self.sheet.set_message(str(exc))
+        else:
+            self.sequence = engine.page_sequence(pages, options.back_mode)
+            if pages:
+                total = sum(photo.copies for photo in photos)
+                text = f"{plural(total, 'foto', 'fotos')} em {plural(len(pages), 'folha', 'folhas')}"
+                if pages[0].rotated:
+                    text += " · fotos giradas para economizar papel"
+                self.summary.setText(text)
+            else:
+                self.summary.setText("Nenhuma foto na folha")
+                self.sheet.set_message("Selecione uma pasta ou arraste fotos para esta janela.")
+        self.btn_generate.setEnabled(bool(self.sequence) and self.worker is None)
+        self.show_page(self.page_index)
+
+    def show_page(self, index):
+        total = len(self.sequence)
+        self.page_index = max(0, min(index, total - 1))
+        self.btn_previous.setEnabled(self.page_index > 0)
+        self.btn_next.setEnabled(self.page_index < total - 1)
+        if not total:
+            self.page_label.setText("")
+            return
+        page, is_back = self.sequence[self.page_index]
+        side = "verso" if is_back else "frente"
+        self.page_label.setText(f"Página {self.page_index + 1} de {total} ({side})")
+        self.sheet.set_page(page, is_back, self.current_options())
+
+    def refresh_sheet(self):
+        self.sheet.update()
+
+    def update_option_widgets(self):
+        self.margin_spin.setEnabled(self.margin_check.isChecked())
+        self.margin_hint.setText(
+            "Borda que a impressora não alcança; fica totalmente livre."
+            if self.margin_check.isChecked()
+            else "Sem margem, a impressora pode cortar as fotos da borda. O modo "
+                 "\"sem bordas\" costuma ampliar a página e mudar o tamanho das fotos."
+        )
+
+    def handle_options_changed(self, *args):
+        if self._restoring_settings:
+            return
+        self.update_option_widgets()
+        self.refresh_editor()
+        self.refresh_layout()
+        self.save_options()
+
+    # --- Tamanhos de fotos ------------------------------------------------
+
+    def load_sizes(self):
+        """Carrega os tamanhos salvos e retorna o último usado."""
+        self.sizes = {}
+        try:
+            saved = json.loads(self.settings.value("presets/items", "{}"))
+        except (TypeError, json.JSONDecodeError):
+            saved = {}
+        for name, size in saved.items() if isinstance(saved, dict) else ():
+            try:
+                width, height = int(size["width"]), int(size["height"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if name.strip() and 1 <= width <= MAX_ITEM_MM and 1 <= height <= MAX_ITEM_MM:
+                self.sizes[name.strip()] = {"width": width, "height": height}
+        self.sizes = self.sizes or {name: dict(size) for name, size in DEFAULT_SIZES.items()}
+
+        active = self.settings.value("session/size", "", str)
+        if active in self.sizes:
+            return active
+        # Versões anteriores guardavam só a medida, que podia não ter sido salva.
+        try:
+            last = {
+                "width": int(self.settings.value("session/width", 30)),
+                "height": int(self.settings.value("session/height", 40)),
+            }
+        except (TypeError, ValueError):
+            last = None
+        active = next((name for name, size in self.sizes.items() if size == last), None)
+        if active is None and last and all(1 <= v <= MAX_ITEM_MM for v in last.values()):
+            active = f"{last['width']} x {last['height']}"
+            self.sizes[active] = last
+        return active or next(iter(self.sizes))
+
+    def refresh_size_combo(self, active):
+        self.size_combo.blockSignals(True)
+        self.size_combo.clear()
+        for name in sorted(self.sizes, key=str.casefold):
+            self.size_combo.addItem(size_label(name, self.sizes[name]), name)
+        self.size_combo.setCurrentIndex(max(0, self.size_combo.findData(active)))
+        self.size_combo.blockSignals(False)
+
+    def edit_sizes(self):
+        dialog = SizesDialog(self.sizes, self.size_combo.currentData(), self)
+        dialog.exec()
+        self.sizes = dialog.sizes
+        self.refresh_size_combo(dialog.active)
+        dialog.deleteLater()
+        self.settings.setValue("presets/items", json.dumps(self.sizes, ensure_ascii=False))
+        self.handle_options_changed()
         self.settings.sync()
 
-    def refresh_preset_combo(self, selected_name=None):
-        self.preset_combo.blockSignals(True)
-        self.preset_combo.clear()
-        self.preset_combo.addItem("Escolha uma predefinição", None)
-        for name in sorted(self.presets, key=str.casefold):
-            self.preset_combo.addItem(name, name)
-
-        selected_index = self.preset_combo.findData(selected_name)
-        self.preset_combo.setCurrentIndex(max(0, selected_index))
-        self.preset_combo.blockSignals(False)
-        self.btn_delete_preset.setEnabled(selected_index > 0)
-
-    def sync_preset_selection(self):
-        if not hasattr(self, "preset_combo"):
-            return
-
-        width = self.input_width.value()
-        height = self.input_height.value()
-        matching_name = next(
-            (
-                name
-                for name, dimensions in self.presets.items()
-                if dimensions["width"] == width and dimensions["height"] == height
-            ),
-            None,
-        )
-        self.refresh_preset_combo(matching_name)
-
-    def apply_selected_preset(self, index):
-        preset_name = self.preset_combo.itemData(index)
-        self.btn_delete_preset.setEnabled(bool(preset_name))
-        if not preset_name or preset_name not in self.presets:
-            return
-
-        dimensions = self.presets[preset_name]
-        self.input_width.blockSignals(True)
-        self.input_height.blockSignals(True)
-        try:
-            self.input_width.setValue(dimensions["width"])
-            self.input_height.setValue(dimensions["height"])
-        finally:
-            self.input_width.blockSignals(False)
-            self.input_height.blockSignals(False)
-        self.handle_dimensions_changed()
-
-    def create_preset(self):
-        width = self.input_width.value()
-        height = self.input_height.value()
-        suggested_name = f"{width} x {height}"
-        name, accepted = QInputDialog.getText(
-            self,
-            "Nova predefinição",
-            "Nome da predefinição:",
-            QLineEdit.EchoMode.Normal,
-            suggested_name,
-        )
-        name = name.strip()
-        if not accepted or not name:
-            return
-
-        existing_name = next(
-            (saved_name for saved_name in self.presets if saved_name.casefold() == name.casefold()),
-            None,
-        )
-        if existing_name:
-            answer = QMessageBox.question(
-                self,
-                "Substituir predefinição",
-                f'A predefinição "{existing_name}" já existe. Deseja atualizá-la?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-            del self.presets[existing_name]
-
-        self.presets[name] = {"width": width, "height": height}
-        self.save_presets()
-        self.refresh_preset_combo(name)
-
-    def delete_selected_preset(self):
-        preset_name = self.preset_combo.currentData()
-        if not preset_name or preset_name not in self.presets:
-            return
-
-        answer = QMessageBox.question(
-            self,
-            "Excluir predefinição",
-            f'Deseja excluir a predefinição "{preset_name}"?',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        del self.presets[preset_name]
-        self.save_presets()
-        self.refresh_preset_combo()
+    # --- Sessão -----------------------------------------------------------
 
     def restore_session_state(self):
+        def number(key, default, kind=int):
+            try:
+                return kind(self.settings.value(key, default))
+            except (TypeError, ValueError):
+                return default
+
         try:
-            width = self.settings.value("session/width", 30, int)
-            height = self.settings.value("session/height", 40, int)
-            include_back = self.settings.value("session/include_back", True, bool)
-            self.input_width.setValue(width)
-            self.input_height.setValue(height)
-            self.toggle_back.setChecked(include_back)
+            self.refresh_size_combo(self.load_sizes())
+            self.margin_spin.setValue(number("session/margin", engine.MIN_MARGIN_MM))
+            self.gap_spin.setValue(number("session/gap", 0.0, float))
+            self.marks_check.setChecked(self.settings.value("session/crop_marks", True, bool))
+            self.margin_check.setChecked(self.settings.value("session/use_margin", True, bool))
+            self.rotate_check.setChecked(self.settings.value("session/auto_rotate", True, bool))
+            self.paper_combo.setCurrentIndex(
+                max(0, self.paper_combo.findText(self.settings.value("session/paper", "A4", str)))
+            )
+            # Versões anteriores guardavam apenas se o verso estava ligado.
+            had_back = self.settings.value("session/include_back", True, bool)
+            back_mode = self.settings.value(
+                "session/back_order", engine.BACK_SEPARATE if had_back else engine.BACK_NONE, str
+            )
+            self.back_combo.setCurrentIndex(max(0, self.back_combo.findData(back_mode)))
 
-            saved_folder = self.settings.value("session/folder", "", str)
-            if saved_folder and Path(saved_folder).is_dir():
-                self.set_selected_folder(saved_folder)
-
-            geometry = self.settings.value("window/geometry")
+            geometry = self.settings.value("window/geometry_v2")
             if geometry:
                 self.restoreGeometry(geometry)
         finally:
             self._restoring_settings = False
 
-        self.update_preview()
-        self.update_option_labels()
-        self.sync_preset_selection()
+        self.update_option_widgets()
+        self.refresh_editor()
+        self.refresh_layout()
+        saved_folder = self.settings.value("session/folder", "", str)
+        if saved_folder and Path(saved_folder).is_dir():
+            self.open_folder(saved_folder, warn=False)
+
+    def save_options(self):
+        self.settings.setValue("session/size", self.size_combo.currentData())
+        self.settings.setValue("session/margin", self.margin_spin.value())
+        self.settings.setValue("session/gap", self.gap_spin.value())
+        self.settings.setValue("session/auto_rotate", self.rotate_check.isChecked())
+        self.settings.setValue("session/paper", self.paper_combo.currentText())
+        self.settings.setValue("session/use_margin", self.margin_check.isChecked())
+        self.settings.setValue("session/crop_marks", self.marks_check.isChecked())
+        self.settings.setValue("session/back_order", self.back_combo.currentData())
 
     def save_session_state(self):
-        if self._restoring_settings:
-            return
-        self.settings.setValue("session/width", self.input_width.value())
-        self.settings.setValue("session/height", self.input_height.value())
-        self.settings.setValue("session/include_back", self.toggle_back.isChecked())
+        self.save_options()
         self.settings.setValue("session/folder", self.selected_folder or "")
-        self.settings.setValue("window/geometry", self.saveGeometry())
+        self.settings.setValue("window/geometry_v2", self.saveGeometry())
         self.settings.sync()
 
-    def generate_pdf(self):
-        if not self.selected_folder or not Path(self.selected_folder).is_dir():
-            QMessageBox.warning(self, "Aviso", "Selecione uma pasta primeiro.")
-            return
+    # --- Geração do PDF ---------------------------------------------------
 
-        w_mm = self.input_width.value()
-        h_mm = self.input_height.value()
-
-        output_directory = self.settings.value("session/output_directory", "", str)
-        if not output_directory or not Path(output_directory).is_dir():
-            output_directory = self.selected_folder
-        suggested_output = str(Path(output_directory) / "Mosaico.pdf")
-        output_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Salvar PDF",
-            suggested_output,
-            "PDF Files (*.pdf)",
+    def ask_output_path(self):
+        directory = self.settings.value("session/output_directory", "", str)
+        if not directory or not Path(directory).is_dir():
+            directory = self.selected_folder or str(Path.home())
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Salvar PDF", str(Path(directory) / "Mosaico.pdf"), "PDF (*.pdf)"
         )
-        
+        if not chosen:
+            return None
+        if not chosen.lower().endswith(".pdf"):
+            chosen += ".pdf"
+            # O diálogo só confirmou a substituição do nome sem a extensão.
+            if Path(chosen).exists():
+                answer = QMessageBox.question(
+                    self,
+                    "Substituir arquivo",
+                    f"O arquivo já existe. Deseja substituí-lo?\n{chosen}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return None
+        self.settings.setValue("session/output_directory", str(Path(chosen).parent))
+        return chosen
+
+    def generate_pdf(self):
+        photos = self.included_photos()
+        if not photos or self.worker is not None:
+            return
+        output_path = self.ask_output_path()
         if not output_path:
             return
 
-        if not output_path.lower().endswith(".pdf"):
-            output_path = f"{output_path}.pdf"
-        self.settings.setValue("session/output_directory", str(Path(output_path).parent))
+        self.progress_dialog = QProgressDialog("Preparando fotos...", "Cancelar", 0, len(photos), self)
+        self.progress_dialog.setWindowTitle("Gerando PDF")
+        self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.progress_dialog.setMinimumDuration(0)
+        self.progress_dialog.setAutoClose(False)
+        self.progress_dialog.setAutoReset(False)
+        self.progress_dialog.setValue(0)
 
-        try:
-            self.btn_generate.setEnabled(False)
-            self.btn_generate.setText("Gerando...")
-            QApplication.processEvents() # Força a atualização da UI
+        self.output_path = output_path
+        # Cópias: a thread não pode ver ajustes feitos durante a geração.
+        self.worker = PdfWorker(
+            [replace(photo) for photo in photos], self.current_options(), output_path, self
+        )
+        self.btn_generate.setEnabled(False)
+        self.progress_dialog.canceled.connect(self.worker.requestInterruption)
+        self.worker.progress.connect(self.handle_progress)
+        self.worker.succeeded.connect(self.handle_success)
+        self.worker.failed.connect(self.handle_failure)
+        self.worker.cancelled.connect(self.finish_generation)
+        self.worker.start()
 
-            include_back_page = self.toggle_back.isChecked()
-            generate_mosaic_pdf(self.selected_folder, w_mm, h_mm, output_path, include_back_page=include_back_page)
+    def handle_progress(self, done, total):
+        if self.progress_dialog and not self.progress_dialog.wasCanceled():
+            self.progress_dialog.setValue(done)
+            if done == total:
+                self.progress_dialog.setLabelText("Gravando o PDF...")
 
-            mode = "com verso" if include_back_page else "somente com as fotos"
-            QMessageBox.information(self, "Sucesso", f"PDF {mode} gerado com sucesso em:\n{output_path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Erro", f"Ocorreu um erro ao gerar o PDF:\n{str(e)}")
-        finally:
-            self.btn_generate.setEnabled(True)
-            self.update_option_labels()
+    def finish_generation(self):
+        self.worker.wait()
+        self.worker.deleteLater()
+        self.worker = None
+        self.progress_dialog.canceled.disconnect()
+        self.progress_dialog.close()
+        self.progress_dialog.deleteLater()
+        self.progress_dialog = None
+        self.btn_generate.setEnabled(bool(self.sequence))
+
+    def handle_failure(self, message):
+        self.finish_generation()
+        QMessageBox.critical(self, "Erro", f"Ocorreu um erro ao gerar o PDF:\n{message}")
+
+    def handle_success(self, result):
+        output_path = self.output_path
+        self.finish_generation()
+        skipped = [(photo.path, reason) for photo, reason in self.unreadable.items()]
+        skipped += [entry for entry in result.skipped if entry[0] not in dict(skipped)]
+
+        box = QMessageBox(self)
+        box.setWindowTitle("PDF gerado")
+        box.setIcon(QMessageBox.Icon.Warning if skipped else QMessageBox.Icon.Information)
+        text = (
+            f"{plural(result.photos, 'foto', 'fotos')} em "
+            f"{plural(result.sheets, 'folha', 'folhas')}.\n{output_path}\n\n"
+            "Na impressão, use escala 100% (tamanho real), sem ajustar à página."
+        )
+        if skipped:
+            ignored = plural(len(skipped), "arquivo ignorado", "arquivos ignorados")
+            text += f"\n\n{ignored} por não poder ser lido:\n"
+            text += "\n".join(path.name for path, _ in skipped[:8])
+            if len(skipped) > 8:
+                text += "\n..."
+            box.setDetailedText("\n".join(f"{path}: {reason}" for path, reason in skipped))
+        box.setText(text)
+        open_pdf = box.addButton("Abrir PDF", QMessageBox.ButtonRole.ActionRole)
+        open_folder = box.addButton("Abrir pasta", QMessageBox.ButtonRole.ActionRole)
+        close = box.addButton("Fechar", QMessageBox.ButtonRole.RejectRole)
+        box.setEscapeButton(close)
+        box.exec()
+        if box.clickedButton() is open_pdf:
+            self.open_path(output_path)
+        elif box.clickedButton() is open_folder:
+            self.open_path(Path(output_path).parent)
+
+    def open_path(self, path):
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            QMessageBox.warning(self, "Aviso", f"Não foi possível abrir:\n{path}")
 
     def closeEvent(self, event):
+        if self.worker is not None:
+            self.worker.requestInterruption()
+            self.worker.wait()
+        self.loader.shutdown()
         self.save_session_state()
         super().closeEvent(event)
 

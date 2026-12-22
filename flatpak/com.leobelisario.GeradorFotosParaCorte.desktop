@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Gerador de Fotos para Corte
+Comment=Crie PDFs com fotos e marcas de corte
+Exec=gerador-fotos-para-corte
+Icon=com.leobelisario.GeradorFotosParaCorte
+Terminal=false
+Categories=Graphics;Photography;Qt;
+Keywords=fotos;imagens;mosaico;PDF;corte;

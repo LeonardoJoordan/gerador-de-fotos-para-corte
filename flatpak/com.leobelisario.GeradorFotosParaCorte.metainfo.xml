@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.leobelisario.GeradorFotosParaCorte</id>
+  <name>Gerador de Fotos para Corte</name>
+  <summary>Crie PDFs com fotos e marcas de corte</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <description>
+    <p>
+      Monte folhas com fotos nas dimensões escolhidas, marcas de
+      corte e páginas de verso opcionais com os nomes dos arquivos.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.leobelisario.GeradorFotosParaCorte.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.1.0" date="2026-12-22"/>
+    <release version="1.0.0" date="2026-07-20"/>
+  </releases>
+</component>

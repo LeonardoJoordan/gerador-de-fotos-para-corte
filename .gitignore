@@ -36,6 +36,9 @@ htmlcov/
 *.flatpak
 *.flatpakref
 
+# AppImage
+*.AppImage
+
 # Editores
 .idea/
 .vscode/
